@@ -2095,20 +2095,20 @@ unsafe extern "C" fn on_viewable(
     if !ok {
         return qjs::JS_EXCEPTION;
     }
-    let previous = lists(cx)
+    let Some(previous) = lists(cx)
         .map
         .borrow_mut()
         .get_mut(&id)
-        .and_then(|d| d.timer.take());
+        .map(|d| d.timer.take())
+    else {
+        return UNDEFINED;
+    };
     if let Some(exc) = previous.and_then(|t| clear_viewable_timer(cx, t)) {
         // SAFETY: rethrows the owned VM interrupt.
         return unsafe { qjs::JS_Throw(cx, exc) };
     }
     if ms.is_nan() || ms <= 0.0 {
         return report(cx, id);
-    }
-    if !lists(cx).map.borrow().contains_key(&id) {
-        return UNDEFINED;
     }
     // Reported once the range stayed `minimumViewTime`.
     let fire = native(cx, report_later, 0, &mut [qjs::JS_NewFloat64(id as f64)]);
@@ -5250,13 +5250,11 @@ mod tests {
     #[test]
     fn viewability_timer_lifecycle_errors_and_interrupts() {
         let mk = || {
-            let mut o = HostOptions::default();
+            let (e, mut o) = (Arc::new(Mutex::new(String::new())), HostOptions::default());
             o.limits.call_budget = std::time::Duration::from_millis(20);
-            let mut h = Host::with_options(o).unwrap();
-            let e = Arc::new(Mutex::new(String::new()));
-            let s = e.clone();
+            let (mut h, s) = (Host::with_options(o).unwrap(), e.clone());
             h.set_error_handler(Box::new(move |x| s.lock().unwrap().push_str(&x.message)));
-            h.eval_source(r#"import { List, mount, signal } from "nsh"; const r = setTimeout, show = signal(true), vt = (globalThis.vt = { wait: () => 500, out: [], dispose: () => show.set(false), s(k) { if (k===1) clearTimeout=undefined; else if (k===2) clearTimeout=()=>{throw Error("ct")}; else if (k===3) vt.wait=()=>(vt.dispose(),500); else if (k===4) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>0; } else if (k===5) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>(vt.dispose(),500); } else if (k===6) vt.wait=()=>500; else if (k===7) vt.wait=()=>{throw Error("cfg")}; else if (k===8) { vt.wait=()=>500; setTimeout=()=>{throw Error("st")}; } else if (k===9) setTimeout=undefined; else if (k===10) { setTimeout=(f,m)=>{const t=r(f,m);vt.dispose();return t;}; } else if (k>=11) vt.wait=()=>[0,undefined,NaN][k-11]; return k<=2 ? (!vt.out.length && (vt.dispose(), true)) : true; } }); mount(() => If({ get when() { return show(); }, children: () => List({ each: ["r0","r1","r2","r3","r4"].map(id => ({ id })), children: () => null, viewabilityConfig: { get minimumViewTime() { return vt.wait(); } }, onViewableItemsChange: ({ viewableItems }) => vt.out.push(viewableItems.map(t => t.key).join(",")) }) }));"#).unwrap();
+            h.eval_source(r#"import { List, mount, signal } from "nsh"; const r = setTimeout, f = signal(0), vt = (globalThis.vt = { wait: () => 500, out: [], dispose: () => unmount(), s(k) { if (k===1) clearTimeout=undefined; else if (k===2) clearTimeout=()=>{throw Error("ct")}; else if (k===3) { clearTimeout=undefined; vt.wait=()=>(vt.dispose(),500); } else if (k===4) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>0; } else if (k===5) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>(vt.dispose(),500); } else if (k===6) { setTimeout=(f,m)=>{const t=r(f,m);vt.dispose();clearTimeout=()=>{for(;;){}};return t;}; } else if (k===7) vt.wait=()=>500; else if (k===8) vt.wait=()=>{throw Error("cfg")}; else if (k===9) { vt.wait=()=>500; setTimeout=()=>{throw Error("st")}; } else if (k===10) setTimeout=undefined; else if (k===11) { setTimeout=(f,m)=>{const t=r(f,m);vt.dispose();return t;}; } else if (k>=12) vt.wait=()=>[0,undefined,NaN][k-12]; return k<=2 ? (!vt.out.length && (vt.dispose(), f(), true)) : true; } }); const unmount = mount(() => List({ each: ["r0","r1","r2","r3","r4"].map(id => ({ id })), children: () => null, viewabilityConfig: { get minimumViewTime() { return vt.wait(); } }, onViewableItemsChange: ({ viewableItems }) => vt.out.push(viewableItems.map(t => t.key).join(",")) }));"#).unwrap();
             let id = h.take_ops().ops.iter().rev().find_map(|o| match *o {
                 Op::Create { id, .. } => Some(id),
                 _ => None,
@@ -5270,9 +5268,10 @@ mod tests {
             let p = EventPayload::Map(vec![("first", n(a)), ("last", n(b))]);
             h.dispatch_event(l, EventKind::ViewableItemsChange, &p);
         };
-        for k in 0..=5usize {
+        for k in 0..=6usize {
             let (h, l, e) = mk();
-            let due = (k != 3).then(|| (send(&h, l, 0.0, 1.0), h.next_timer().unwrap()).1);
+            let due =
+                (k != 3 && k != 6).then(|| (send(&h, l, 0.0, 1.0), h.next_timer().unwrap()).1);
             ok(&h, &format!("vt.s({k})"));
             let _ = (k >= 3).then(|| send(&h, l, 0.0, 2.0));
             assert!((k != 0 && k != 3) || h.next_timer().is_none(), "case {k}");
@@ -5284,13 +5283,14 @@ mod tests {
         let (h, l, e) = mk();
         for s in 0..11usize {
             let (k, a, b, some) = match s {
-                0 | 2 | 4 => (6, (s / 2) as f64, (s / 2 + 1) as f64, true),
-                1 | 3 | 5 => (11 + s / 2, (s / 2) as f64, (s / 2 + 2) as f64, false),
-                _ => (s, 0.0, 1.0, s <= 7),
+                0 | 2 | 4 => (7, (s / 2) as f64, (s / 2 + 1) as f64, true),
+                1 | 3 | 5 => (12 + s / 2, (s / 2) as f64, (s / 2 + 2) as f64, false),
+                _ => (s + 1, 0.0, 1.0, s <= 7),
             };
-            ok(&h, &format!("vt.s({k})"));
+            let n = (ok(&h, &format!("vt.s({k})")), e.lock().unwrap().len()).1;
             send(&h, l, a, b);
             assert_eq!(h.next_timer().is_some(), some, "step {s}");
+            assert_eq!(e.lock().unwrap().len() > n, s == 7 || s == 8, "step {s}");
             let _ = (!some).then(|| h.run_timers(later));
         }
         assert!(e.lock().unwrap().contains("cfg") && e.lock().unwrap().contains("st"));
