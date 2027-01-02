@@ -810,6 +810,7 @@ fn local_now() -> NaiveDateTime {
 /// What a calendar's grid takes: the props of a `Calendar`, or the ones a
 /// `DatePicker` passes on.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Config {
     pub(crate) default_month: Prop<Option<CalendarMonth>>,
     pub(crate) number_of_months: Prop<u32>,
@@ -914,6 +915,9 @@ pub(crate) struct Grid {
     /// The app did not handle every event from before the last of them yet:
     /// a value it sets now came first.
     waiting_new: Stored<bool>,
+    /// The calendar's owner: [`Grid::waiting_came_last`] schedules its
+    /// `after_answer` reset here so child view unmounts do not drop it.
+    owner: Owner,
     /// The calendar shows its terminal form ([`is_terminal`]).
     terminal: bool,
 }
@@ -963,6 +967,7 @@ impl Grid {
             came: stored(None),
             waiting: signal(VecDeque::new()),
             waiting_new: stored(false),
+            owner: Owner::current(),
             terminal: is_terminal(),
         };
         let first = stored(true);
@@ -1266,8 +1271,10 @@ impl Grid {
     /// days that wait ([`Grid::waiting_new`]).
     fn waiting_came_last(self) {
         self.waiting_new.replace(true);
-        after_answer(move || {
-            self.waiting_new.replace(false);
+        self.owner.run(|| {
+            after_answer(move || {
+                self.waiting_new.try_with(|v| *v = false);
+            });
         });
     }
 
@@ -3026,6 +3033,7 @@ mod tests {
             came: stored(None),
             waiting: signal(VecDeque::new()),
             waiting_new: stored(false),
+            owner: Owner::current(),
             terminal: false,
         };
         grid.light_stop();
@@ -3213,5 +3221,139 @@ mod tests {
         assert_eq!(grid.view.get_untracked(), Mode::Year);
         assert_eq!(grid.page.get_untracked(), d(2026, 10, 1));
         owner.dispose();
+    }
+
+    #[test]
+    fn waiting_new_resets_after_day_cell_unmount_and_cancels_on_calendar_unmount() {
+        use std::cell::{Cell, RefCell};
+
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem,
+            element::Root,
+            geometry::{Size, px},
+        };
+
+        type Snap = (bool, usize, NaiveDate, Mode);
+        type Shared = (Rc<Cell<Snap>>, Rc<RefCell<Vec<Date>>>, Rc<Cell<bool>>);
+        thread_local! {
+            static STATE: RefCell<Option<Shared>> = const { RefCell::new(None) };
+            static SENTINEL: Cell<Option<Stored<bool>>> = const { Cell::new(None) };
+        }
+
+        #[component]
+        fn CalendarCase() -> impl IntoElement {
+            let value = signal(Date::Range(Some(d(2026, 10, 15)), None));
+            let cfg = Config {
+                number_of_months: Prop::new(1),
+                ..Config::default()
+            };
+            let grid = Grid::new(cfg, move || value.get());
+            let (snap, changes, _) = STATE.with(|s| s.borrow().clone()).expect("state");
+            let sentinel = SENTINEL.with(Cell::get).expect("sentinel");
+            let changed: Rc<dyn Fn(Date)> = Rc::new(move |date| changes.borrow_mut().push(date));
+            let ans = changed.clone();
+            view()
+                .child(view().on_press(move |_: &()| {
+                    grid.waiting.set(VecDeque::from([d(2026, 10, 16)]));
+                }))
+                .child(view().on_press(move |_: &()| {
+                    value.set((d(2026, 12, 10), d(2026, 12, 12)).into());
+                }))
+                .child(view().on_press(move |_: &()| grid.waiting_answered(&*ans)))
+                .child(view().on_press(move |_: &()| {
+                    let s = (
+                        grid.waiting_new.get(),
+                        grid.waiting.get_untracked().len(),
+                        grid.page.get_untracked(),
+                        grid.view.get_untracked(),
+                    );
+                    snap.set(s);
+                }))
+                .child(view().on_press(move |_: &()| {
+                    let mut g = grid;
+                    g.waiting_new = sentinel;
+                    g.waiting_came_last();
+                }))
+                .children(calendar_view(grid, changed))
+        }
+
+        #[component]
+        fn RootHost() -> impl IntoElement {
+            let mounted = signal(true);
+            let sentinel = stored(false);
+            SENTINEL.with(|s| s.set(Some(sentinel)));
+            let (_, _, sent) = STATE.with(|s| s.borrow().clone()).expect("state");
+            view()
+                .child(view().on_press(move |_: &()| mounted.set(false)))
+                .child(view().on_press(move |_: &()| sent.set(sentinel.get())))
+                .child(when(move || mounted.get(), calendar_case))
+        }
+
+        let snap = Rc::new(Cell::new((false, 0, d(2026, 10, 1), Mode::Day)));
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let sent = Rc::new(Cell::new(false));
+        STATE.with(|s| *s.borrow_mut() = Some((snap.clone(), changes.clone(), sent.clone())));
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(400.0)));
+        core.mount_root(&Root::of::<RootHost>());
+        let batch = core.commit().expect("mount");
+        STATE.with(|s| *s.borrow_mut() = None);
+        SENTINEL.with(|s| s.set(None));
+
+        let press_ids = |b: &nsh_core::MountBatch| -> Vec<_> {
+            b.items
+                .iter()
+                .filter_map(|i| match i {
+                    MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let ids = press_ids(&batch);
+        let (unmount, read_sent, queue, set_dec) = (ids[0], ids[1], ids[2], ids[3]);
+        let (answer, snapshot, arm_sent, month_toggle, day_cell) =
+            (ids[4], ids[5], ids[6], ids[9], ids[11]);
+        let press = |c: &mut Core<ApproxTextEngine>, id| {
+            assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+        };
+        let drain = |c: &mut Core<ApproxTextEngine>| {
+            c.take_events(&mut Vec::new());
+            assert!(c.has_due_answers());
+            let _ = c.commit();
+            assert!(!c.has_due_answers());
+        };
+
+        // Day cell unmount before `run_answers` must not drop the `waiting_new` reset.
+        press(&mut core, queue);
+        press(&mut core, day_cell);
+        press(&mut core, month_toggle);
+        let _ = core.commit();
+        drain(&mut core);
+        press(&mut core, snapshot);
+        assert_eq!((snap.get().0, snap.get().3), (false, Mode::Month));
+
+        // Controlled update clears stale waiting picks and turns to December without clobber.
+        press(&mut core, set_dec);
+        let _ = core.commit();
+        press(&mut core, answer);
+        press(&mut core, snapshot);
+        assert_eq!((snap.get().1, snap.get().2), (0, d(2026, 12, 1)));
+        assert!(changes.borrow().is_empty());
+
+        // Unmounting Calendar before `run_answers` cancels the reset (proves Calendar-owner scope).
+        press(&mut core, month_toggle);
+        let reopened = press_ids(&core.commit().expect("day view"));
+        press(&mut core, queue);
+        press(&mut core, reopened[0]);
+        press(&mut core, arm_sent);
+        press(&mut core, snapshot);
+        press(&mut core, read_sent);
+        assert!(snap.get().0 && sent.get());
+        press(&mut core, unmount);
+        let _ = core.commit();
+        drain(&mut core);
+        press(&mut core, read_sent);
+        assert!(sent.get(), "Calendar unmount must cancel waiting_new reset");
     }
 }
