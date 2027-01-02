@@ -234,6 +234,8 @@ list_atoms! {
     last => "last",
     viewability_config => "viewabilityConfig",
     minimum_view_time => "minimumViewTime",
+    set_timeout => "setTimeout",
+    clear_timeout => "clearTimeout",
     key => "key",
     id => "id",
 }
@@ -2015,11 +2017,11 @@ unsafe extern "C" fn separated_run(
 
 // --- Viewability ------------------------------------------------------------------
 
-fn call_timer(cx: *mut JsContext, name: &CStr, args: &mut [JsValue]) -> JsValue {
+fn call_timer(cx: *mut JsContext, name: qjs::JSAtom, args: &mut [JsValue]) -> JsValue {
     // SAFETY: calls a global timer function if callable; intermediate values are freed.
     unsafe {
         let global = qjs::JS_GetGlobalObject(cx);
-        let f = qjs::JS_GetPropertyStr(cx, global, name.as_ptr());
+        let f = get_atom(cx, global, name);
         qjs::JS_FreeValue(cx, global);
         let r = if qjs::JS_IsException(f) {
             f
@@ -2034,7 +2036,11 @@ fn call_timer(cx: *mut JsContext, name: &CStr, args: &mut [JsValue]) -> JsValue 
 }
 
 fn clear_viewable_timer(cx: *mut JsContext, timer: f64) -> Option<JsValue> {
-    let r = call_timer(cx, c"clearTimeout", &mut [qjs::JS_NewFloat64(timer)]);
+    let r = call_timer(
+        cx,
+        list_atoms(cx).clear_timeout,
+        &mut [qjs::JS_NewFloat64(timer)],
+    );
     // SAFETY: `r` is ours; preserve VM interrupts, drop normal teardown errors.
     unsafe {
         let exc = qjs::JS_IsException(r).then(|| qjs::JS_GetException(cx));
@@ -2112,7 +2118,7 @@ unsafe extern "C" fn on_viewable(
     }
     // Reported once the range stayed `minimumViewTime`.
     let fire = native(cx, report_later, 0, &mut [qjs::JS_NewFloat64(id as f64)]);
-    let timer = call_timer(cx, c"setTimeout", &mut [fire, qjs::JS_NewFloat64(ms)]);
+    let timer = call_timer(cx, atoms.set_timeout, &mut [fire, qjs::JS_NewFloat64(ms)]);
     let mut t = 0f64;
     // SAFETY: values made here are freed.
     let ok = unsafe {
