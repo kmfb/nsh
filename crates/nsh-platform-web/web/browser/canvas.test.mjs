@@ -64,3 +64,90 @@ test("measureText gives the font's line box as well as the width", () => {
   assert.equal(m.fontBoundingBoxAscent, 59.5);
   assert.equal(m.fontBoundingBoxDescent, 15.4);
 });
+
+function offscreenRecording() {
+  const drawings = [];
+  const invoke = (op, args) => {
+    if (op === 600) {
+      return {
+        path: [],
+        context: [
+          { name: "fillRect", code: 21, defaults: [0, 0, 0, 0] },
+          { name: "clearRect", code: 23, defaults: [0, 0, 0, 0] },
+        ],
+        properties: [
+          { name: "lineWidth", code: 26, initial: 1 },
+          { name: "globalAlpha", code: 32, initial: 1 },
+          { name: "globalCompositeOperation", code: 33, initial: "source-over" },
+        ],
+      };
+    }
+    if (op === 605) return args[0].map(() => true);
+    throw new Error(`op ${op}`);
+  };
+  const request = (op, out) => {
+    if (op === 604) {
+      drawings.push([...out]);
+      return Promise.resolve();
+    }
+    throw new Error(`request ${op}`);
+  };
+  const { OffscreenCanvas } = createCanvas(invoke, {}, {}, () => true, () => {}, request);
+  const canvas = new OffscreenCanvas(100, 100);
+  return { canvas, cx: canvas.getContext("2d"), drawings };
+}
+
+test("offscreen clearRect does not keep properties restored after save", () => {
+  const { canvas, cx, drawings } = offscreenRecording();
+  cx.fillStyle = "blue";
+  cx.lineWidth = 2;
+  cx.setLineDash([4, 2]);
+  cx.save();
+  cx.fillStyle = "red";
+  cx.lineWidth = 40;
+  cx.setLineDash([1]);
+  cx.globalAlpha = 0.25;
+  cx.globalCompositeOperation = "destination-out";
+  cx.fillRect(0, 0, 100, 100);
+  cx.restore();
+  cx.clearRect(0, 0, 100, 100);
+  cx.save();
+  cx.strokeStyle = { __av: 0 };
+  cx.restore();
+  cx.clearRect(0, 0, 100, 100);
+  cx.fillRect(0, 0, 10, 10);
+  canvas.convertToBlob();
+  assert.equal(drawings.length, 1);
+  assert.deepEqual(drawings[0], [24, "blue", 26, 2, 30, [4, 2], 21, 0, 0, 10, 10]);
+});
+
+test("offscreen clearRect unwinds nested saves and properties first set inside a save", () => {
+  const { canvas, cx, drawings } = offscreenRecording();
+  cx.fillStyle = "blue";
+  cx.save();
+  cx.fillStyle = "green";
+  cx.globalAlpha = 0.5;
+  cx.save();
+  cx.fillStyle = "red";
+  cx.fillStyle = "yellow";
+  cx.globalAlpha = 0.2;
+  cx.lineWidth = 8;
+  cx.restore();
+  cx.clearRect(0, 0, 100, 100);
+  cx.lineWidth = 4;
+  cx.restore();
+  cx.restore();
+  cx.clearRect(0, 0, 100, 100);
+  cx.fillRect(0, 0, 10, 10);
+  canvas.convertToBlob();
+  cx.save();
+  cx.fillStyle = "red";
+  cx.restore();
+  cx.clearRect(0, 0, 100, 100);
+  cx.fillRect(0, 0, 10, 10);
+  canvas.convertToBlob();
+  assert.equal(drawings.length, 2);
+  for (const ops of drawings) {
+    assert.deepEqual(ops, [24, "blue", 21, 0, 0, 10, 10]);
+  }
+});

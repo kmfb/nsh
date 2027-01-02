@@ -348,18 +348,15 @@ pub(super) struct Reuse {
     identity: bool,
     /// A clip is set.
     clipped: bool,
-    /// `(identity, clipped, undo_mark)` of each open `save`.
-    saved: Vec<(bool, bool, usize)>,
+    /// `identity` and `clipped` of each open `save`.
+    saved: Vec<(bool, bool)>,
     /// The current path's operations since its `beginPath`.
     path: Vec<Rec>,
     /// Every operation of `path` was added under the identity transform.
     path_exact: bool,
-    /// Each property's last operation that took effect (as recorded), by
-    /// code.
+    /// Each property's last operation that took effect outside any open
+    /// `save` (as recorded), by code.
     properties: Vec<(i32, Vec<Rec>)>,
-    /// Property state before the first change to a code in an open `save`
-    /// frame (`None`: unset before that frame), unwound on `restore`.
-    undo: Vec<(i32, Option<Vec<Rec>>)>,
 }
 
 impl Reuse {
@@ -373,7 +370,6 @@ impl Reuse {
             path: Vec::new(),
             path_exact: true,
             properties: Vec::new(),
-            undo: Vec::new(),
         }
     }
 }
@@ -417,20 +413,11 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
     let code = *code as i32;
     let args = &r.out[start + 1..];
     match code {
-        CV_SAVE => t.saved.push((t.identity, t.clipped, t.undo.len())),
+        CV_SAVE => t.saved.push((t.identity, t.clipped)),
         CV_RESTORE => {
-            if let Some((identity, clipped, mark)) = t.saved.pop() {
+            if let Some((identity, clipped)) = t.saved.pop() {
                 t.identity = identity;
                 t.clipped = clipped;
-                for (code, prev) in t.undo.drain(mark..).rev() {
-                    match prev {
-                        Some(op) => match t.properties.iter_mut().find(|(c, _)| *c == code) {
-                            Some(slot) => slot.1 = op,
-                            None => t.properties.push((code, op)),
-                        },
-                        None => t.properties.retain(|(c, _)| *c != code),
-                    }
-                }
             }
         }
         CV_TRANSLATE => t.identity &= constants(args) == Some([0.0, 0.0]),
@@ -447,32 +434,20 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
             t.path.extend_from_slice(&r.out[start..]);
             t.path_exact &= t.identity;
         }
-        CV_FILL_STYLE..=CV_TEXT_BASELINE | CV_FONT_VARIANT_NUMERIC => {
-            // Kept only when it takes effect: the decoder drops a value it
-            // cannot read, and the one before stays.
+        CV_FILL_STYLE..=CV_TEXT_BASELINE | CV_FONT_VARIANT_NUMERIC if t.saved.is_empty() => {
+            // Kept only when no `save` is open (anything set inside one will
+            // have been restored before a clear can drop the recording) and
+            // when it takes effect (the decoder drops a value it cannot read,
+            // and the one before stays).
             let op = r.out[start..].to_vec();
             let len = op.len();
             let op = Rc::new(op);
             let effective = decode(&RecList(op.clone()), 0, len).is_ok_and(|d| d.ops.len() == 1);
             if effective {
                 let op = Rc::unwrap_or_clone(op);
-                let record_undo = t
-                    .saved
-                    .last()
-                    .is_some_and(|&(_, _, mark)| !t.undo[mark..].iter().any(|(c, _)| *c == code));
                 match t.properties.iter_mut().find(|(c, _)| *c == code) {
-                    Some(slot) => {
-                        let prev = std::mem::replace(&mut slot.1, op);
-                        if record_undo {
-                            t.undo.push((code, Some(prev)));
-                        }
-                    }
-                    None => {
-                        if record_undo {
-                            t.undo.push((code, None));
-                        }
-                        t.properties.push((code, op));
-                    }
+                    Some(slot) => slot.1 = op,
+                    None => t.properties.push((code, op)),
                 }
             }
         }
@@ -491,7 +466,6 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
             if !covers || !t.identity || t.clipped || !t.saved.is_empty() {
                 return;
             }
-            debug_assert!(t.undo.is_empty());
             if !t.path.is_empty() && !t.path_exact {
                 return;
             }

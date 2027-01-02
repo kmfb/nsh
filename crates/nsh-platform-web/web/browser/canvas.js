@@ -36,7 +36,8 @@ export function createCanvas(invoke, reactive, dom, live, wake, request = () => 
     else if(code===20)t.clipped=true;
     else if(code===7){t.path=[];t.pathExact=true;}
     else if(code>=8&&code<=17){t.path.push(code,...values);t.pathExact&&=t.identity;}
-    else if((code>=24&&code<=39)||code===43){let h=t.properties.get(code);if(!h)t.properties.set(code,h=[]);h.push([code,...values]);}
+    // A clear only drops the recording when no `save` is open, so properties set inside one will have been restored before then.
+    else if((code>=24&&code<=39)||code===43){if(!t.saved.length){let h=t.properties.get(code);if(!h)t.properties.set(code,h=[]);h.push([code,...values]);}}
     else if(code===23){
       const [x,y,w,h]=values;
       if(!values.every(n=>typeof n==="number"&&Number.isFinite(n)))return;

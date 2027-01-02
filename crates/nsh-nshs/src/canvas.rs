@@ -453,9 +453,11 @@ fn kept_by_clear(out: &[Rec], width: f64, height: f64) -> Option<Vec<std::ops::R
                 path.push(at..end);
                 path_exact &= identity;
             }
-            CV_FILL_STYLE..=CV_TEXT_BASELINE | CV_FONT_VARIANT_NUMERIC => {
-                // Kept only when it takes effect: the decoder drops a value
-                // it cannot read, and the one before stays.
+            CV_FILL_STYLE..=CV_TEXT_BASELINE | CV_FONT_VARIANT_NUMERIC if saved.is_empty() => {
+                // Kept only when no `save` is open (anything set inside one
+                // will have been restored before a clear can drop the
+                // recording) and when it takes effect (the decoder drops a
+                // value it cannot read, and the one before stays).
                 let op = Rc::new(out[at..end].to_vec());
                 if decode(&RecList(op), 0, end - at).is_ok_and(|d| d.ops.len() == 1) {
                     match properties.iter_mut().find(|(c, _)| *c == code) {
@@ -709,3 +711,120 @@ const OWN_STATE: &[(&str, &str, &str)] = &[
     ("shadowOffsetY", "number", "0"),
     ("lineDash", "number[]", "[]"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Color, Op,
+        canvas::{CanvasOp, Num, Paint},
+        geometry::Points,
+        platform::Environment,
+    };
+
+    fn render_ops(source: &str) -> Vec<Vec<CanvasOp>> {
+        let mut app =
+            crate::App::start_with("offscreen.ts", source, &[], &Environment::default()).unwrap();
+        let mut ops = Vec::new();
+        app.take_ops(&mut ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::RenderCanvas { request, .. } => Some(request.drawing.ops),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reuse_restores_properties_across_clear_rect() {
+        let drawings = render_ops(
+            r#"
+            import { OffscreenCanvas, createAnimatedValue } from "nsh";
+            const canvas = new OffscreenCanvas(100, 100);
+            const cx = canvas.getContext("2d");
+            cx.fillStyle = "blue";
+            cx.lineWidth = 2;
+            cx.setLineDash([4, 2]);
+            cx.save();
+            cx.fillStyle = "red";
+            cx.lineWidth = 40;
+            cx.setLineDash([1]);
+            cx.globalAlpha = 0.25;
+            cx.globalCompositeOperation = "destination-out";
+            cx.fillRect(0, 0, 100, 100);
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.beginPath();
+            cx.moveTo(0, 50);
+            cx.lineTo(100, 50);
+            if (cx.isPointInStroke(50, 60)) throw new Error("leaked lineWidth after restore");
+            cx.save();
+            cx.strokeStyle = createAnimatedValue(0);
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.fillRect(0, 0, 10, 10);
+            canvas.convertToBlob();
+            "#,
+        );
+        assert_eq!(drawings.len(), 1);
+        let (ops, blue) = (&drawings[0], Paint::Color(Color::parse("blue").unwrap()));
+        assert!(!ops.iter().any(|op| matches!(op, CanvasOp::ClearRect(_))));
+        assert!(ops.contains(&CanvasOp::FillStyle(blue)));
+        assert!(ops.contains(&CanvasOp::LineWidth(Num::Const(2.0))));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            CanvasOp::LineDash(d) if d.as_ref() == [Points(4.0), Points(2.0)]
+        )));
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            CanvasOp::GlobalAlpha(_) | CanvasOp::Composite(_) | CanvasOp::StrokeStyle(_)
+        )));
+    }
+
+    #[test]
+    fn reuse_unwinds_nested_saves_and_extra_restore() {
+        let drawings = render_ops(
+            r#"
+            import { OffscreenCanvas } from "nsh";
+            const canvas = new OffscreenCanvas(100, 100);
+            const cx = canvas.getContext("2d");
+            cx.fillStyle = "blue";
+            cx.save();
+            cx.fillStyle = "green";
+            cx.globalAlpha = 0.5;
+            cx.save();
+            cx.fillStyle = "red";
+            cx.fillStyle = "yellow";
+            cx.globalAlpha = 0.2;
+            cx.lineWidth = 8;
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.lineWidth = 4;
+            cx.restore();
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.fillRect(0, 0, 10, 10);
+            canvas.convertToBlob();
+            cx.save();
+            cx.fillStyle = "red";
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.fillRect(0, 0, 10, 10);
+            canvas.convertToBlob();
+            "#,
+        );
+        assert_eq!(drawings.len(), 2);
+        let blue = Paint::Color(Color::parse("blue").unwrap());
+        for ops in &drawings {
+            assert!(!ops.iter().any(|op| matches!(op, CanvasOp::ClearRect(_))));
+            let fills: Vec<_> = ops
+                .iter()
+                .filter(|op| matches!(op, CanvasOp::FillStyle(_)))
+                .collect();
+            assert_eq!(fills, [&CanvasOp::FillStyle(blue.clone())]);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, CanvasOp::GlobalAlpha(_) | CanvasOp::LineWidth(_)))
+            );
+        }
+    }
+}
