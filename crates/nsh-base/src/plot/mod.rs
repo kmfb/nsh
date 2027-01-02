@@ -1104,13 +1104,23 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let generation = props.appear_generation;
     let memory = appear::AppearMemory::new();
     effect(move || {
-        let Some(key) = generation.get() else { return };
+        let time = appear.time;
+        let reset = || {
+            if appearing.get_untracked() {
+                time.set(1.0);
+                untracked(|| appearing.set(false));
+            }
+        };
+        let Some(key) = generation.get() else {
+            reset();
+            return;
+        };
         if !shown.get() {
+            reset();
             return;
         }
         let finished = memory.finished(&key);
         let timing = untracked(|| motion.get().and_then(|m| m.appear));
-        let time = appear.time;
         match timing {
             Some(timing) if timing.duration_ms > 0.0 && !reduce_motion() && !finished => {
                 untracked(|| appear.easing.set(timing.easing));
@@ -1120,18 +1130,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                     easing: Easing::Linear,
                     ..timing
                 };
+                let end = time.timing_with(1.0, linear);
                 let memory = memory.clone();
                 spawn(async move {
                     // Stopped by a newer generation: that one ends it.
-                    if time.timing_with(1.0, linear).await {
+                    if end.await {
                         memory.finish(&key);
                         appearing.set(false);
                     }
                 });
             }
             _ => {
-                time.set(1.0);
-                untracked(|| appearing.set(false));
+                reset();
                 if !finished {
                     memory.finish(&key);
                 }
@@ -2374,5 +2384,129 @@ mod tests {
                 &[Some(3), Some(0), None],
             );
         });
+    }
+
+    #[test]
+    fn appear_resets_when_generation_clears_or_plot_hides() {
+        use std::sync::{Arc, Mutex};
+
+        use nsh_core::{
+            MountItem, Size,
+            animation::{AnimationOp, Graph},
+            canvas::CanvasOp,
+            element::{RowAccessor, Rows, Timing},
+            prelude::*,
+        };
+
+        use super::{AppearKey, PlotMotion, plot, plot_appear_scope};
+
+        fn btn(label: &'static str, f: impl Fn() + 'static) -> View {
+            view().label(label).w(px(10.0)).h(px(10.0)).on_press(f)
+        }
+
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let id = stored(1_u32);
+            let key = signal(Some(AppearKey::from(1_u32)));
+            let shown = signal(true);
+            let appear = Some(Timing::new(300.0, Easing::Linear));
+            let chart = plot()
+                .data(Rows::from_columns(
+                    3,
+                    [("v".into(), vec![10.0, 20.0, 30.0])],
+                ))
+                .y(RowAccessor::key("v"))
+                .appear_generation(move || key.get())
+                .motion(PlotMotion {
+                    appear,
+                    ..Default::default()
+                })
+                .style_with(move |s| s.w(px(if shown.get() { 200.0 } else { 0.0 })).h(px(100.0)))
+                .child(line().stroke_color(rgb(0x3366ff)));
+            let next = move || {
+                id.replace(id.get() + 1);
+                key.set(Some(id.get().into()));
+            };
+            view()
+                .child(plot_appear_scope().child(chart))
+                .child(btn("Clear", move || key.set(None)))
+                .child(btn("Next", next))
+                .child(btn("Toggle", move || shown.update(|s| *s = !*s)))
+        }
+
+        let cfg = nsh_engine::EngineConfig {
+            viewport: Size::new(px(300.0), px(300.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
+            ..nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<Harness>())
+        };
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.pause_clock().unwrap();
+        let state = Arc::new(Mutex::new((
+            Graph::default(),
+            None::<u32>,
+            0usize,
+            None::<bool>,
+        )));
+        let into = state.clone();
+        app.observe(move |_, batch| {
+            let (mut s, mut zeroes) = (into.lock().unwrap(), Vec::new());
+            for item in &batch.items {
+                if let MountItem::Animation(op) = item {
+                    match *op {
+                        AnimationOp::Set { node, value: 0.0 } => zeroes.push(node),
+                        AnimationOp::Start { node, .. } => {
+                            s.1 = Some(node);
+                            s.2 += usize::from(zeroes.contains(&node));
+                        }
+                        _ => {}
+                    }
+                    s.0.apply(op.clone(), &mut Vec::new());
+                } else if let MountItem::Canvas { drawing, .. } = item
+                    && !drawing.ops.is_empty()
+                {
+                    s.3 = Some(
+                        drawing
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, CanvasOp::Clip(..))),
+                    );
+                }
+            }
+        });
+        let status = || {
+            let s = state.lock().unwrap();
+            let settled = !s.0.is_animating() && s.0.value(s.1.unwrap()) == Some(1.0);
+            (s.3, settled, s.2)
+        };
+
+        app.first_render().unwrap();
+        app.wait_for("label:Clear").unwrap();
+        assert_eq!(status(), (Some(true), false, 1));
+
+        // Clearing generation mid-appear stops animation, restores time=1, and removes clip.
+        app.run_for(Duration::from_millis(100)).unwrap();
+        app.press("label:Clear").unwrap();
+        assert_eq!(status(), (Some(false), true, 1));
+        app.run_for(Duration::from_millis(400)).unwrap();
+        assert_eq!(status().0, Some(false));
+
+        // Hiding mid-appear resets without marking finished; showing replays and finishes cleanly.
+        app.press("label:Next").unwrap();
+        assert_eq!(status().0, Some(true));
+        app.press("label:Toggle").unwrap();
+        assert!(status().1);
+        app.run_for(Duration::from_millis(400)).unwrap();
+        app.press("label:Toggle").unwrap();
+        assert_eq!(status().0, Some(true));
+        app.run_for(Duration::from_millis(400)).unwrap();
+        assert_eq!(status().0, Some(false));
+
+        // Hiding mid-appear then clearing generation while hidden leaves plot at rest on show.
+        app.press("label:Next").unwrap();
+        assert_eq!(status().0, Some(true));
+        for btn in ["label:Toggle", "label:Clear", "label:Toggle"] {
+            app.press(btn).unwrap();
+        }
+        assert_eq!((status().0, status().1), (Some(false), true));
     }
 }
