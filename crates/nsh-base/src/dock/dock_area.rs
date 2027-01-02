@@ -786,6 +786,7 @@ pub(crate) struct AreaBounds {
 /// What the area's views and listeners share (`Copy`: handles).
 #[derive(Clone, Copy)]
 pub(crate) struct AreaCx {
+    owner: Owner,
     pub(crate) props: DockAreaProps,
     emit: Stored<AreaEmit>,
     /// The user resizes the splits and the docks by their handles. Off for
@@ -900,6 +901,7 @@ impl AreaCx {
         let emit: AreaEmit = Rc::new(emit);
         let me = element_ref();
         Self {
+            owner: Owner::current(),
             props,
             emit: stored(emit),
             resizable,
@@ -1025,6 +1027,17 @@ impl AreaCx {
         has
     }
 
+    /// Clears a transient slot on the next turn under this area's owner.
+    fn clear_next_turn<T: 'static>(self, slot: Stored<Option<T>>) {
+        if self.owner.is_live() {
+            self.owner.run(|| {
+                set_timeout(std::time::Duration::ZERO, move || {
+                    slot.try_with(|v| *v = None);
+                });
+            });
+        }
+    }
+
     /// Applies `f` to the layout; when it changed something, reports the
     /// new layout (and the panels that left), keeping it when the app does
     /// not control it.
@@ -1044,10 +1057,7 @@ impl AreaCx {
         } else {
             self.pending.replace(Some(next.clone()));
             // An app that does not take it back leaves the layout it has.
-            let pending = self.pending;
-            set_timeout(std::time::Duration::ZERO, move || {
-                pending.replace(None);
-            });
+            self.clear_next_turn(self.pending);
         }
         self.emit(DockAreaEvent::LayoutChange(next.to_layout()));
         for panel in before.removed_in(&next) {
@@ -1135,14 +1145,14 @@ impl AreaCx {
     pub(crate) fn set_dock_open(self, placement: DockPlacement, open: bool) {
         if !self.compact.get_untracked() {
             if self.edit(|area| area.set_dock_open(placement, open)) {
+                if !self.owner.is_live() {
+                    return;
+                }
                 // An app whose `compact` follows the dock being open
                 // flips it in this turn: carry the open across.
                 self.opened.replace(open.then_some(placement));
                 if open {
-                    let opened = self.opened;
-                    set_timeout(std::time::Duration::ZERO, move || {
-                        opened.replace(None);
-                    });
+                    self.clear_next_turn(self.opened);
                 }
             }
             return;
@@ -1916,4 +1926,124 @@ fn preview(
                 .get()
                 .map(|r| r.render("preview", tab))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, SystemTime},
+    };
+
+    use nsh_engine::{Clock, EngineConfig};
+    use nsh_testing::{Headless, windowed_root};
+
+    use super::*;
+    use crate::dock::{DockLayout, DockNode, DockRegion};
+
+    fn ids(node: &DockNode) -> String {
+        match node {
+            DockNode::Tabs { panels, .. } => panels.iter().map(PanelId::as_str).collect(),
+            DockNode::Split { children, .. } => children.iter().map(ids).collect(),
+        }
+    }
+
+    fn start() -> Headless {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(800.0), px(600.0)),
+            clock: Clock::manual(SystemTime::now()),
+            ..EngineConfig::new(windowed_root::<Harness>())
+        })
+        .unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    #[component]
+    fn Harness() -> impl IntoElement {
+        let mut left = DockRegion::new(DockLayout::tabs().panel("files"));
+        left.open = Some(false);
+        let layout = DockAreaLayout::new(DockLayout::tabs().panel("a").panel("b").panel("c"))
+            .with_dock(DockPlacement::Left, left);
+        let (show, drop_area, child, edit) =
+            (signal(true), signal(false), signal(true), signal(false));
+        let reported = signal(String::new());
+        let area = component_ref::<DockArea>();
+        let box20 = |id| view().test_id(id).w(px(20.0)).h(px(20.0));
+        let api = move |id, drop, f: fn(&DockAreaApi)| {
+            box20(id).on_press(move || {
+                drop_area.set(drop);
+                if let Some(a) = area.api::<DockAreaApi>() {
+                    f(&a);
+                }
+            })
+        };
+        view()
+            .child(when(show, move || {
+                dock_area()
+                    .layout(layout.clone())
+                    .on_layout_change(move |next: &DockAreaLayout| {
+                        reported.set(ids(&next.center));
+                        child.set(false);
+                        if drop_area.get_untracked() {
+                            show.set(false);
+                        }
+                    })
+                    .component_ref(&area)
+                    .w(px(800.0))
+                    .h(px(500.0))
+            }))
+            .child(when(child, move || {
+                effect(move || {
+                    if edit.get()
+                        && let Some(a) = area.api::<DockAreaApi>()
+                    {
+                        a.remove_panel("a".into());
+                    }
+                });
+                view()
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .child(api("close", true, |a| a.close_panel("a".into())))
+                    .child(api("open", true, |a| {
+                        a.set_dock_open(DockPlacement::Left, true)
+                    }))
+                    .child(box20("child").on_press(move || edit.set(true)))
+                    .child(api("rm-b", false, |a| a.remove_panel("b".into()))),
+            )
+            .child(text(move || format!("{}:{}", show.get(), reported.get())))
+    }
+
+    #[test]
+    fn unmounting_after_parent_edits_cancels_cleanup_timers() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.location().is_some_and(|l| l.file() == file!())
+                && info.to_string().contains("after its owner was disposed")
+            {
+                HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            prev(info);
+        }));
+        for (btn, want) in [("id:close", "false:bc"), ("id:open", "false:abc")] {
+            let mut app = start();
+            app.press(btn).unwrap();
+            app.run_for(Duration::from_millis(1)).unwrap();
+            assert!(app.shows(want));
+        }
+        assert_eq!(HITS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unmounting_child_owner_does_not_cancel_pending_timer() {
+        let mut app = start();
+        app.press("id:child").unwrap();
+        assert!(app.shows("true:bc"));
+        app.run_for(Duration::from_millis(1)).unwrap();
+        app.press("id:rm-b").unwrap();
+        assert!(app.shows("true:ac"));
+    }
 }
