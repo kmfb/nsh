@@ -273,7 +273,7 @@ struct Inner {
     /// its controls, its pagination items): the keys are bound while one
     /// has it.
     focused: Signal<u32>,
-    /// The carousel's owner: a swipe's slide is let go of under it.
+    /// The carousel's owner: deferred answers and re-center timers run under it.
     owner: Owner,
     cx: Scope<CarouselEvent>,
 }
@@ -784,10 +784,12 @@ impl Ctl {
     fn recenter_later(&self) {
         let generation = self.0.generation.get();
         let ctl = self.clone();
-        set_timeout(Duration::from_millis(RECENTER_MS), move || {
-            if ctl.0.generation.get() == generation && !ctl.0.dragging.get_untracked() {
-                ctl.recenter();
-            }
+        self.0.owner.run(|| {
+            set_timeout(Duration::from_millis(RECENTER_MS), move || {
+                if ctl.0.generation.get() == generation && !ctl.0.dragging.get_untracked() {
+                    ctl.recenter();
+                }
+            });
         });
     }
 
@@ -1446,9 +1448,120 @@ pub fn CarouselPaginationItem(
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::element::{create_root, reactive::Runtime};
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{
+        Command, MountItem, Size,
+        element::{create_root, reactive::Runtime},
+        platform::Os,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
 
     use super::*;
+
+    #[component]
+    fn LoopingHarness() -> impl IntoElement {
+        let mounted = signal(true);
+        let wide = signal(false);
+        view()
+            .child(when(
+                move || mounted.get(),
+                move || {
+                    carousel()
+                        .default_index(4)
+                        .looping(true)
+                        .child(
+                            carousel_content()
+                                .h(px(100.0))
+                                .style_with(move |s| {
+                                    s.w(px(if wide.get() { 320.0 } else { 300.0 }))
+                                })
+                                .child(
+                                    (1..=5u32)
+                                        .map(|n| {
+                                            carousel_item()
+                                                .w(px(300.0))
+                                                .h(px(100.0))
+                                                .child(text(format!("Slide {n}")))
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                        )
+                        .child(carousel_next().accessibility_label("Next").child(text(">")))
+                },
+            ))
+            .child(
+                view()
+                    .on_press(move || wide.set(true))
+                    .child(text("Resize")),
+            )
+            .child(
+                view()
+                    .on_press(move || mounted.set(false))
+                    .child(text("Unmount")),
+            )
+    }
+
+    fn start_looping() -> (Headless, Arc<Mutex<Vec<MountItem>>>) {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<LoopingHarness>())
+        };
+        config.environment.os = Os::MacOs;
+        let mut app = Headless::start(config).unwrap();
+        let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+        let into = seen.clone();
+        app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+        app.first_render().unwrap();
+        app.wait_for("Slide 5").unwrap();
+        seen.lock().unwrap().clear();
+        (app, seen)
+    }
+
+    fn scroll_commands(seen: &Arc<Mutex<Vec<MountItem>>>) -> Vec<(f32, bool)> {
+        std::mem::take(&mut *seen.lock().unwrap())
+            .into_iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    command: Command::ScrollTo { x, animated, .. },
+                    ..
+                } => Some((x.0, animated)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recenter_survives_viewport_resize_before_timeout() {
+        let (mut app, seen) = start_looping();
+        app.press("role:button[Next]").unwrap();
+        assert_eq!(scroll_commands(&seen), [(3000.0, true)]);
+        app.run_for(Duration::from_millis(100)).unwrap();
+        app.press("text:Resize").unwrap();
+        assert_eq!(scroll_commands(&seen), []);
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert_eq!(scroll_commands(&seen), [(1500.0, false)]);
+    }
+
+    #[test]
+    fn unmounting_carousel_cancels_pending_recenter_timer() {
+        for swipe in [false, true] {
+            let (mut app, seen) = start_looping();
+            if swipe {
+                app.scroll("text:Slide 5", px(200.0)).unwrap();
+            } else {
+                app.press("role:button[Next]").unwrap();
+            }
+            assert_eq!(scroll_commands(&seen), [(3000.0, true)]);
+            app.run_for(Duration::from_millis(100)).unwrap();
+            app.press("text:Unmount").unwrap();
+            seen.lock().unwrap().clear();
+            app.run_for(Duration::from_millis(700)).unwrap();
+            assert_eq!(scroll_commands(&seen), []);
+        }
+    }
 
     #[test]
     fn the_indicator_loses_its_target_when_its_carousel_is_gone() {
